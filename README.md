@@ -1,13 +1,41 @@
 # supportkit: an embeddable LLM support-chat SDK
 
-This is an SDK for engineers who want to add a support assistant to their app. They bring:
+supportkit is a Python SDK for adding a support assistant to an application. The host app brings:
 
 - a model provider
-- their tools
+- its tools
 - a place to store conversations
 
 The SDK handles the conversation loop: streaming, tool calls, state, retries, fallback, human
 handoff and persistence. What the host app gets back is a typed event stream.
+
+## Overview
+
+Building a support chat means more than calling a model. The reply has to stream, tool calls need
+to run safely against the user's own data, a provider outage must not break the chat, and a
+conversation has to survive restarts and double submits. supportkit packages these concerns behind
+one `ChatClient` and one `Conversation` object, so the host app only renders events.
+
+## Features
+
+- Streaming replies as typed events (`text`, `tool_call`, `tool_result`, `retrying`, `handoff`,
+  `error`, `done`), each with `to_dict()` for SSE or WebSocket forwarding.
+- Tool calling: a `@tool` decorator builds the JSON schema from type hints. Arguments are validated,
+  tools run concurrently within a turn, and a per-call timeout applies.
+- Injected `ToolContext` that the model cannot see or set, so tools can scope data to the
+  authenticated user.
+- Persisted conversations in `SQLiteStore` (optimistic concurrency) or `InMemoryStore`.
+- Idempotency keys, so a retried request returns the stored answer without another model call.
+- Timeouts, retries with backoff and jitter, a circuit breaker per provider, fallback providers and
+  a canned degraded answer when every provider is down.
+- Human handoff through a built-in `escalate_to_human` tool, with `add_agent_message()` and
+  `hand_back_to_bot()`.
+- Before-send hooks, including a built-in `redact_pii` hook that masks emails, card numbers and
+  phone numbers.
+- Per-user rate limiting and context windows (`TokenWindow`, `SummarizingWindow`).
+- An Anthropic provider (optional extra) and a scripted `MockProvider` for offline use and tests.
+
+## Quick start
 
 ```python
 from supportkit import ChatClient, SQLiteStore, ToolContext, redact_pii, tool
@@ -30,6 +58,8 @@ async for ev in conv.stream("Where is order 1042?", idempotency_key=request_id):
         case "handoff":     ui.show_human_joined(ev.reason)
         case "done":        ui.finish(ev.message_id, degraded=ev.degraded)
 ```
+
+`orders` and `current_user` in the snippet stand for the host app's own objects.
 
 ## Architecture
 
@@ -166,21 +196,62 @@ is persisted.
 messages are stored for the human agent, the model is not called, `add_agent_message()` records
 the agent's replies, and `hand_back_to_bot()` returns control to the bot.
 
-## Example app
+## Project structure
 
-`examples/app.py` is a FastAPI host that streams events over SSE. `examples/widget.html` is a small
-chat UI for it.
+```
+src/supportkit/
+  client.py          ChatClient, redact_pii
+  conversation.py    Conversation: stream/send, turn loop, idempotency, handoff
+  context.py         TokenWindow, SummarizingWindow
+  resilience.py      RetryPolicy, CircuitBreaker, TokenBucket
+  store.py           Store protocol, InMemoryStore, SQLiteStore
+  tools.py           @tool, ToolContext, argument validation, escalate_to_human
+  types.py           messages, statuses, typed events
+  errors.py          SupportKitError and its subclasses
+  providers/         base Provider protocol, AnthropicProvider, MockProvider
+examples/
+  app.py             FastAPI host that streams events over SSE
+  widget.html        small chat UI for the example app
+tests/               test_sdk.py, test_example_app.py
+```
+
+## Getting started
+
+Requirements: Python 3.11 or newer. The core SDK has no runtime dependencies.
+
+```bash
+pip install -e .                  # core SDK
+pip install -e ".[anthropic]"     # adds the Anthropic provider
+pip install -e ".[example]"       # adds FastAPI and Uvicorn for the example app
+```
+
+Run the example app:
 
 ```bash
 pip install -e ".[example]"
 uvicorn examples.app:app --port 8020        # http://localhost:8020 (mock model without ANTHROPIC_API_KEY)
 ```
 
+With `ANTHROPIC_API_KEY` set, the example uses the Anthropic provider. Without it, the example uses
+a rule-based mock model. The conversation database defaults to `examples/chats.db` and can be
+changed with `CHAT_DB`.
+
+## Example app
+
+`examples/app.py` is a FastAPI host that streams events over SSE. `examples/widget.html` is a small
+chat UI for it.
+
 I tested it in the browser. The answer to "where is order 1042?" streams in after the
 `lookup_order` call. "I want a human" triggers the handoff, and the UI shows that a teammate
 has joined.
 
-## Tests
+## Testing
+
+```bash
+pip install -e ".[dev]"
+pytest -q
+ruff check src tests examples
+```
 
 `pytest` runs 24 tests, all offline with the scripted `MockProvider`:
 
@@ -197,5 +268,9 @@ has joined.
 - **Context:** context windows never orphan tool results, and the summary keeps early facts.
 - **Formats and the example app:** Anthropic message conversion, and the example app over SSE,
   including cross-user isolation.
+
+CI runs `ruff check` and `pytest -q` on Python 3.12.
+
+## Limitations
 
 The Anthropic provider wasn't run against the live API here, because no API key was available.
